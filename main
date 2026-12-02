@@ -1,0 +1,1525 @@
+-- ==========================================================
+-- ENCHANT TREE (versi simpel) + AUTO DROP
+-- ==========================================================
+-- Menu utama: tombol "TREE" dan "DROP" untuk buka / tutup window masing-masing.
+-- TP hanya SEKALI saat tombol TP ditekan (tidak pindah-pindah sendiri), cocok untuk
+-- menaruh beberapa akun di pohon yang berbeda.
+--
+-- WINDOW TREE:
+--   1. SCAN TREE : cari semua Enchanted Tree (yang punya ProximityPrompt) di
+--                  workspace.Maps.Vegetation.Trees, lalu cek ada pemain lain di sekitarnya.
+--   2. TABEL     : Enchant Tree 1 | KOSONG / TERISI (nama + jarak pemain) | jarak | [TP]
+--   3. TP        : teleport ke pohon itu (cek ulang dulu: hanya kalau masih KOSONG)
+--   4. AUTO F    : tekan F otomatis tiap "Jeda F" detik (START/STOP)
+--   5. LOCK ROTASI: badan karakter tidak berputar (arah hadap dikunci)
+-- WINDOW DROP: drop item (Mat_ColorfulLog) dari slot inventory 1 - 25 tiap 1 detik
+--   lewat Remotes.Inventory.RequestDropItem { inventorySlot, quantity, itemId, category }
+-- WINDOW RESPAWN:
+--   GET POSISI = simpan posisi (CFrame) sekarang (disimpan ke file per akun)
+--   TP         = kembali ke posisi tersimpan (tanpa scan tree lagi)
+--   RESPAWN    = respawn karakter (saja)
+-- Tombol: 0 = start/stop auto F | End atau X (menu) = tutup script
+-- ==========================================================
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
+
+local player = Players.LocalPlayer
+
+-- ==========================================================
+-- PENGATURAN
+-- ==========================================================
+local TREE_FOLDER_PATH = { "Maps", "Vegetation", "Trees" }
+local TREE_PREFIX = "EnchantedTree"
+local DEFAULT_PLAYER_RADIUS = 10  -- ada pemain lain sedekat ini dari pohon = TERISI
+local DEFAULT_F_DELAY = 1         -- jeda auto F (detik)
+local DEFAULT_OFFSET_Y = 0        -- offset tinggi saat teleport ke pohon
+local AUTO_REFRESH = 3            -- tabel diperbarui otomatis tiap sekian detik (saat terbuka)
+
+if _G.StopEnchantTree then
+    _G.StopEnchantTree()
+end
+
+local isAlive = true
+local autoF = false
+local lockRotation = false
+local connections = {}
+local trees = {} -- hasil scan: { model, position, name }
+
+-- ==========================================================
+-- UI
+-- ==========================================================
+local gui = Instance.new("ScreenGui")
+gui.Name = "EnchantTreeUI"
+gui.ResetOnSpawn = false
+gui.Parent = CoreGui
+
+-- Menu utama (TREE / DROP)
+local menu = Instance.new("Frame")
+menu.Size = UDim2.new(0, 160, 0, 144)
+menu.Position = UDim2.new(0, 30, 0, 120)
+menu.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
+menu.BorderSizePixel = 0
+menu.Parent = gui
+Instance.new("UICorner", menu).CornerRadius = UDim.new(0, 10)
+Instance.new("UIDragDetector", menu)
+
+-- Window TREE
+local frame = Instance.new("Frame")
+frame.Size = UDim2.new(0, 340, 0, 420)
+frame.Position = UDim2.new(0, 200, 0, 120)
+frame.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
+frame.BorderSizePixel = 0
+frame.Visible = false
+frame.Parent = gui
+Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 10)
+Instance.new("UIDragDetector", frame)
+
+local function element(className, props)
+    local object = Instance.new(className)
+    object.BorderSizePixel = 0
+    object.Font = Enum.Font.SourceSansBold
+    object.TextSize = 13
+    object.TextColor3 = Color3.fromRGB(255, 255, 255)
+    for key, value in pairs(props) do
+        object[key] = value
+    end
+    object.Parent = props.Parent or frame
+    if className ~= "TextLabel" then
+        Instance.new("UICorner", object).CornerRadius = UDim.new(0, 5)
+    end
+    return object
+end
+
+local function label(x, y, width, text)
+    return element("TextLabel", {
+        Size = UDim2.new(0, width, 0, 26), Position = UDim2.new(0, x, 0, y),
+        BackgroundTransparency = 1, Font = Enum.Font.SourceSans,
+        TextColor3 = Color3.fromRGB(190, 190, 190), TextXAlignment = Enum.TextXAlignment.Left,
+        Text = text,
+    })
+end
+
+local function box(x, y, width, text)
+    return element("TextBox", {
+        Size = UDim2.new(0, width, 0, 26), Position = UDim2.new(0, x, 0, y),
+        BackgroundColor3 = Color3.fromRGB(50, 50, 50), Font = Enum.Font.SourceSans,
+        Text = tostring(text), ClearTextOnFocus = false,
+    })
+end
+
+-- Isi menu utama
+element("TextLabel", {
+    Size = UDim2.new(1, -40, 0, 24), Position = UDim2.new(0, 12, 0, 5),
+    BackgroundTransparency = 1, TextSize = 14, TextXAlignment = Enum.TextXAlignment.Left,
+    Text = "ENCHANT", Parent = menu,
+})
+local exitButton = element("TextButton", {
+    Size = UDim2.new(0, 20, 0, 20), Position = UDim2.new(1, -26, 0, 7),
+    BackgroundColor3 = Color3.fromRGB(150, 40, 40), Text = "X", Parent = menu,
+})
+local treeMenuButton = element("TextButton", {
+    Size = UDim2.new(1, -24, 0, 30), Position = UDim2.new(0, 12, 0, 34),
+    BackgroundColor3 = Color3.fromRGB(55, 55, 55), TextSize = 14, Text = "TREE", Parent = menu,
+})
+local dropMenuButton = element("TextButton", {
+    Size = UDim2.new(1, -24, 0, 30), Position = UDim2.new(0, 12, 0, 70),
+    BackgroundColor3 = Color3.fromRGB(55, 55, 55), TextSize = 14, Text = "DROP", Parent = menu,
+})
+local respawnMenuButton = element("TextButton", {
+    Size = UDim2.new(1, -24, 0, 30), Position = UDim2.new(0, 12, 0, 106),
+    BackgroundColor3 = Color3.fromRGB(55, 55, 55), TextSize = 14, Text = "RESPAWN", Parent = menu,
+})
+
+-- Judul window TREE + tombol tutup
+element("TextLabel", {
+    Size = UDim2.new(1, -40, 0, 24), Position = UDim2.new(0, 12, 0, 5),
+    BackgroundTransparency = 1, TextSize = 14, TextXAlignment = Enum.TextXAlignment.Left,
+    Text = "TREE",
+})
+local treeClose = element("TextButton", {
+    Size = UDim2.new(0, 20, 0, 20), Position = UDim2.new(1, -26, 0, 7),
+    BackgroundColor3 = Color3.fromRGB(90, 90, 90), Text = "-",
+})
+
+-- Baris pengaturan
+label(12, 34, 110, "Radius pemain")
+local radiusBox = box(110, 34, 50, DEFAULT_PLAYER_RADIUS)
+label(176, 34, 80, "Jeda F (dtk)")
+local fDelayBox = box(256, 34, 50, DEFAULT_F_DELAY)
+label(12, 64, 110, "Offset Y TP")
+local offsetBox = box(110, 64, 50, DEFAULT_OFFSET_Y)
+
+-- Tombol
+local scanButton = element("TextButton", {
+    Size = UDim2.new(0, 100, 0, 28), Position = UDim2.new(0, 12, 0, 96),
+    BackgroundColor3 = Color3.fromRGB(40, 90, 150), Text = "SCAN TREE",
+})
+local autoFButton = element("TextButton", {
+    Size = UDim2.new(0, 100, 0, 28), Position = UDim2.new(0, 120, 0, 96),
+    BackgroundColor3 = Color3.fromRGB(20, 120, 60), Text = "AUTO F: OFF",
+})
+local lockButton = element("TextButton", {
+    Size = UDim2.new(0, 100, 0, 28), Position = UDim2.new(0, 228, 0, 96),
+    BackgroundColor3 = Color3.fromRGB(70, 70, 70), Text = "LOCK ROTASI: OFF",
+    TextSize = 11,
+})
+
+local statusLabel = element("TextLabel", {
+    Size = UDim2.new(1, -24, 0, 20), Position = UDim2.new(0, 12, 0, 128),
+    BackgroundTransparency = 1, Font = Enum.Font.SourceSans, TextSize = 12,
+    TextColor3 = Color3.fromRGB(190, 190, 190), TextXAlignment = Enum.TextXAlignment.Left,
+    Text = "Tekan SCAN TREE | 0 = auto F",
+})
+local function setStatus(text)
+    statusLabel.Text = text
+end
+
+local scroll = Instance.new("ScrollingFrame")
+scroll.Size = UDim2.new(1, -16, 1, -160)
+scroll.Position = UDim2.new(0, 8, 0, 152)
+scroll.BackgroundTransparency = 1
+scroll.BorderSizePixel = 0
+scroll.ScrollBarThickness = 4
+scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+scroll.Parent = frame
+local layout = Instance.new("UIListLayout")
+layout.Padding = UDim.new(0, 3)
+layout.SortOrder = Enum.SortOrder.LayoutOrder
+layout.Parent = scroll
+
+-- ==========================================================
+-- SCAN POHON (yang punya ProximityPrompt)
+-- ==========================================================
+local function getRoot()
+    local character = player.Character
+    return character and character:FindFirstChild("HumanoidRootPart")
+end
+
+local function getTreeFolder()
+    local current = workspace
+    for _, name in ipairs(TREE_FOLDER_PATH) do
+        current = current and current:FindFirstChild(name)
+    end
+    return current
+end
+
+-- Posisi pohon = part tempat ProximityPrompt menempel (titik interaksi tebang)
+local function getPromptPosition(model)
+    local prompt = model:FindFirstChildWhichIsA("ProximityPrompt", true)
+    if not prompt then
+        return nil
+    end
+    local parent = prompt.Parent
+    if parent:IsA("Attachment") then
+        return parent.WorldPosition
+    elseif parent:IsA("BasePart") then
+        return parent.Position
+    elseif parent:IsA("Model") then
+        return parent:GetPivot().Position
+    end
+    return nil
+end
+
+local function scanTrees()
+    trees = {}
+    local folder = getTreeFolder()
+    if not folder then
+        setStatus("Folder Maps > Vegetation > Trees tidak ditemukan")
+        return
+    end
+    for _, model in ipairs(folder:GetChildren()) do
+        if model.Name:sub(1, #TREE_PREFIX) == TREE_PREFIX then
+            local position = getPromptPosition(model)
+            if position then
+                table.insert(trees, { model = model, position = position })
+            end
+        end
+    end
+    -- Urut dari yang terdekat dengan karakter
+    local root = getRoot()
+    if root then
+        table.sort(trees, function(a, b)
+            return (a.position - root.Position).Magnitude < (b.position - root.Position).Magnitude
+        end)
+    end
+    for index, tree in ipairs(trees) do
+        tree.name = "Enchant Tree " .. index
+    end
+end
+
+-- Pemain lain terdekat dari pohon dalam radius (atau nil)
+local function playerNearTree(position)
+    local radius = tonumber(radiusBox.Text) or DEFAULT_PLAYER_RADIUS
+    local best, bestDistance = nil, radius
+    for _, other in ipairs(Players:GetPlayers()) do
+        local character = other ~= player and other.Character
+        local otherRoot = character and character:FindFirstChild("HumanoidRootPart")
+        if otherRoot then
+            local distance = (otherRoot.Position - position).Magnitude
+            if distance <= bestDistance then
+                best, bestDistance = other, distance
+            end
+        end
+    end
+    return best, best and bestDistance
+end
+
+-- ==========================================================
+-- TELEPORT
+-- ==========================================================
+local function teleportToTree(tree)
+    if not tree.model.Parent then
+        setStatus(tree.name .. " sudah hilang, SCAN lagi")
+        return
+    end
+    local other, distance = playerNearTree(tree.position)
+    if other then
+        setStatus(string.format("%s TERISI (%s, %.0f stud), batal TP", tree.name, other.DisplayName, distance))
+        return
+    end
+    local character = player.Character
+    local root = getRoot()
+    if not character or not root then
+        return
+    end
+    local standAt = tree.position + Vector3.new(0, tonumber(offsetBox.Text) or DEFAULT_OFFSET_Y, 0)
+    local look = root.CFrame.LookVector * Vector3.new(1, 0, 1)
+    look = look.Magnitude > 0.01 and look.Unit or Vector3.new(0, 0, -1)
+    character:PivotTo(CFrame.lookAt(standAt, standAt + look))
+    root.AssemblyLinearVelocity = Vector3.zero
+    setStatus("Teleport ke " .. tree.name)
+end
+
+-- ==========================================================
+-- TABEL
+-- ==========================================================
+local rowConnections = {}
+
+local function refreshTable()
+    for _, connection in ipairs(rowConnections) do
+        connection:Disconnect()
+    end
+    rowConnections = {}
+    for _, child in ipairs(scroll:GetChildren()) do
+        if child:IsA("Frame") then
+            child:Destroy()
+        end
+    end
+
+    local root = getRoot()
+    local empty = 0
+    for index, tree in ipairs(trees) do
+        local other, distance = playerNearTree(tree.position)
+        local isEmpty = other == nil and tree.model.Parent ~= nil
+        if isEmpty then
+            empty += 1
+        end
+
+        local row = Instance.new("Frame")
+        row.Size = UDim2.new(1, -6, 0, 28)
+        row.BackgroundColor3 = Color3.fromRGB(48, 48, 48)
+        row.BorderSizePixel = 0
+        row.LayoutOrder = index
+        row.Parent = scroll
+        Instance.new("UICorner", row).CornerRadius = UDim.new(0, 5)
+
+        local myDistance = root and (tree.position - root.Position).Magnitude
+        element("TextLabel", {
+            Size = UDim2.new(0, 95, 1, 0), Position = UDim2.new(0, 6, 0, 0),
+            BackgroundTransparency = 1, Font = Enum.Font.SourceSans, TextSize = 12,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            Text = string.format("%s%s", tree.name, myDistance and string.format(" (%.0f)", myDistance) or ""),
+            Parent = row,
+        })
+        element("TextLabel", {
+            Size = UDim2.new(1, -160, 1, 0), Position = UDim2.new(0, 104, 0, 0),
+            BackgroundTransparency = 1, Font = Enum.Font.SourceSansBold, TextSize = 12,
+            TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+            TextColor3 = isEmpty and Color3.fromRGB(120, 255, 120) or Color3.fromRGB(255, 110, 110),
+            Text = isEmpty and "KOSONG"
+                or (other and string.format("TERISI: %s (%.0f)", other.DisplayName, distance) or "HILANG"),
+            Parent = row,
+        })
+        local tpButton = element("TextButton", {
+            Size = UDim2.new(0, 44, 0, 22), Position = UDim2.new(1, -50, 0, 3),
+            BackgroundColor3 = isEmpty and Color3.fromRGB(40, 90, 150) or Color3.fromRGB(70, 70, 70),
+            TextSize = 12, Text = "TP", Parent = row,
+        })
+        table.insert(rowConnections, tpButton.Activated:Connect(function()
+            teleportToTree(tree)
+            refreshTable()
+        end))
+    end
+    setStatus(string.format("%d pohon | %d kosong | %d terisi", #trees, empty, #trees - empty))
+end
+
+-- ==========================================================
+-- AUTO F
+-- ==========================================================
+local function refreshAutoFButton()
+    autoFButton.Text = autoF and "AUTO F: ON" or "AUTO F: OFF"
+    autoFButton.BackgroundColor3 = autoF and Color3.fromRGB(120, 30, 30) or Color3.fromRGB(20, 120, 60)
+end
+
+local function pressF()
+    VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.F, false, game)
+    task.wait(0.05)
+    VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.F, false, game)
+end
+
+task.spawn(function()
+    while isAlive do
+        if autoF then
+            pressF()
+            local delay = math.max(tonumber(fDelayBox.Text) or DEFAULT_F_DELAY, 0.2)
+            local waited = 0
+            while waited < delay and autoF and isAlive do
+                waited += task.wait()
+            end
+        else
+            task.wait(0.2)
+        end
+    end
+end)
+
+-- ==========================================================
+-- LOCK ROTASI: arah hadap badan dikunci (posisi tetap bebas)
+-- ==========================================================
+local lockedLook = nil
+local function setLockRotation(enabled)
+    lockRotation = enabled
+    local character = player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    local root = getRoot()
+    if humanoid then
+        humanoid.AutoRotate = not enabled -- badan tidak ikut berputar ke arah jalan / kamera
+    end
+    lockedLook = nil
+    if enabled and root then
+        local look = root.CFrame.LookVector * Vector3.new(1, 0, 1)
+        lockedLook = look.Magnitude > 0.01 and look.Unit or Vector3.new(0, 0, -1)
+    end
+    lockButton.Text = enabled and "LOCK ROTASI: ON" or "LOCK ROTASI: OFF"
+    lockButton.BackgroundColor3 = enabled and Color3.fromRGB(150, 90, 30) or Color3.fromRGB(70, 70, 70)
+end
+
+table.insert(connections, RunService.Heartbeat:Connect(function()
+    if not lockRotation or not lockedLook then
+        return
+    end
+    local root = getRoot()
+    if root then
+        local look = root.CFrame.LookVector * Vector3.new(1, 0, 1)
+        -- Koreksi hanya kalau arah bergeser (supaya tidak bergetar)
+        if look.Magnitude > 0.01 and look.Unit:Dot(lockedLook) < 0.999 then
+            root.CFrame = CFrame.lookAt(root.Position, root.Position + lockedLook)
+            root.AssemblyAngularVelocity = Vector3.zero
+        end
+    end
+end))
+
+-- ==========================================================
+-- WINDOW DROP (auto drop Colorful Log dari inventory)
+-- ==========================================================
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local dropActive = false
+local dropRepeat = false
+local dropSent = 0
+
+local dropFrame = Instance.new("Frame")
+dropFrame.Size = UDim2.new(0, 230, 0, 330)
+dropFrame.Position = UDim2.new(0, 550, 0, 120)
+dropFrame.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
+dropFrame.BorderSizePixel = 0
+dropFrame.Visible = false
+dropFrame.Parent = gui
+Instance.new("UICorner", dropFrame).CornerRadius = UDim.new(0, 10)
+Instance.new("UIDragDetector", dropFrame)
+
+element("TextLabel", {
+    Size = UDim2.new(1, -40, 0, 24), Position = UDim2.new(0, 12, 0, 5),
+    BackgroundTransparency = 1, TextSize = 14, TextXAlignment = Enum.TextXAlignment.Left,
+    Text = "DROP", Parent = dropFrame,
+})
+local dropClose = element("TextButton", {
+    Size = UDim2.new(0, 20, 0, 20), Position = UDim2.new(1, -26, 0, 7),
+    BackgroundColor3 = Color3.fromRGB(90, 90, 90), Text = "-", Parent = dropFrame,
+})
+
+local function dropField(y, text, default, width)
+    width = width or 60
+    element("TextLabel", {
+        Size = UDim2.new(0, 200 - width, 0, 26), Position = UDim2.new(0, 12, 0, y),
+        BackgroundTransparency = 1, Font = Enum.Font.SourceSans,
+        TextColor3 = Color3.fromRGB(190, 190, 190), TextXAlignment = Enum.TextXAlignment.Left,
+        Text = text, Parent = dropFrame,
+    })
+    return element("TextBox", {
+        Size = UDim2.new(0, width, 0, 26), Position = UDim2.new(1, -12 - width, 0, y),
+        BackgroundColor3 = Color3.fromRGB(50, 50, 50), Font = Enum.Font.SourceSans,
+        Text = tostring(default), ClearTextOnFocus = false, Parent = dropFrame,
+    })
+end
+
+local dropItemBox = dropField(34, "Item", "Mat_ColorfulLog", 120)
+local dropCategoryBox = dropField(64, "Kategori", "Material", 120)
+local dropQuantityBox = dropField(94, "Jumlah per slot", 99)
+local dropFromBox = dropField(124, "Dari slot", 1)
+local dropToBox = dropField(154, "Sampai slot", 25)
+local dropDelayBox = dropField(184, "Jeda per slot (dtk)", 1)
+
+local dropRepeatButton = element("TextButton", {
+    Size = UDim2.new(1, -24, 0, 24), Position = UDim2.new(0, 12, 0, 216),
+    BackgroundColor3 = Color3.fromRGB(70, 70, 70), TextSize = 12, Parent = dropFrame,
+})
+local dropStartButton = element("TextButton", {
+    Size = UDim2.new(1, -24, 0, 28), Position = UDim2.new(0, 12, 0, 246),
+    BackgroundColor3 = Color3.fromRGB(20, 120, 60), Text = "START DROP", Parent = dropFrame,
+})
+local dropStatus = element("TextLabel", {
+    Size = UDim2.new(1, -24, 0, 44), Position = UDim2.new(0, 12, 0, 280),
+    BackgroundTransparency = 1, Font = Enum.Font.SourceSans, TextSize = 12, TextWrapped = true,
+    TextColor3 = Color3.fromRGB(190, 190, 190), TextXAlignment = Enum.TextXAlignment.Left,
+    TextYAlignment = Enum.TextYAlignment.Top, Text = "Siap", Parent = dropFrame,
+})
+
+local function refreshDropButtons()
+    dropRepeatButton.Text = dropRepeat and "ULANG dari awal: ON" or "ULANG dari awal: OFF (sekali jalan)"
+    dropRepeatButton.BackgroundColor3 = dropRepeat and Color3.fromRGB(30, 100, 50) or Color3.fromRGB(70, 70, 70)
+    dropStartButton.Text = dropActive and "STOP DROP" or "START DROP"
+    dropStartButton.BackgroundColor3 = dropActive and Color3.fromRGB(120, 30, 30) or Color3.fromRGB(20, 120, 60)
+end
+refreshDropButtons()
+
+local function getDropRemote()
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    local inventory = remotes and remotes:FindFirstChild("Inventory")
+    return inventory and inventory:FindFirstChild("RequestDropItem")
+end
+
+local function runDrop()
+    local item = dropItemBox.Text:match("^%s*(.-)%s*$")
+    local category = dropCategoryBox.Text:match("^%s*(.-)%s*$")
+    local quantity = tonumber(dropQuantityBox.Text)
+    local from, to = tonumber(dropFromBox.Text), tonumber(dropToBox.Text)
+    local delay = math.max(tonumber(dropDelayBox.Text) or 1, 0.3)
+    if item == "" or category == "" or not quantity or not from or not to or from > to then
+        dropStatus.Text = "Input tidak valid"
+        dropActive = false
+        refreshDropButtons()
+        return
+    end
+    repeat
+        for slot = math.floor(from), math.floor(to) do
+            if not dropActive or not isAlive then
+                return
+            end
+            local remote = getDropRemote()
+            if not remote then
+                dropStatus.Text = "Remote Inventory.RequestDropItem tidak ditemukan"
+                dropActive = false
+                refreshDropButtons()
+                return
+            end
+            pcall(function()
+                remote:FireServer({
+                    inventorySlot = slot,
+                    quantity = math.floor(quantity),
+                    itemId = item,
+                    category = category,
+                })
+            end)
+            dropSent += 1
+            dropStatus.Text = string.format("Drop %s x%d | slot %d/%d | terkirim %d",
+                item, quantity, slot, to, dropSent)
+            local waited = 0
+            while waited < delay and dropActive and isAlive do
+                waited += task.wait()
+            end
+        end
+    until not dropRepeat or not dropActive or not isAlive
+    if dropActive then
+        dropActive = false
+        refreshDropButtons()
+        dropStatus.Text = string.format("Selesai: slot %d-%d | terkirim %d", from, to, dropSent)
+    end
+end
+
+table.insert(connections, dropStartButton.Activated:Connect(function()
+    dropActive = not dropActive
+    refreshDropButtons()
+    if dropActive then
+        task.spawn(runDrop)
+    else
+        dropStatus.Text = string.format("Berhenti | terkirim %d", dropSent)
+    end
+end))
+table.insert(connections, dropRepeatButton.Activated:Connect(function()
+    dropRepeat = not dropRepeat
+    refreshDropButtons()
+end))
+
+-- ==========================================================
+-- WINDOW RESPAWN: simpan posisi, TP balik, respawn
+-- ==========================================================
+local HttpService = game:GetService("HttpService")
+local POSITION_FILE = "enchant_position_" .. player.UserId .. ".json" -- per akun
+local savedCFrame = nil
+
+pcall(function()
+    if isfile and readfile and isfile(POSITION_FILE) then
+        local data = HttpService:JSONDecode(readfile(POSITION_FILE))
+        if type(data) == "table" and #data == 12 then
+            savedCFrame = CFrame.new(table.unpack(data))
+        end
+    end
+end)
+
+local respawnFrame = Instance.new("Frame")
+respawnFrame.Size = UDim2.new(0, 230, 0, 166)
+respawnFrame.Position = UDim2.new(0, 200, 0, 550)
+respawnFrame.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
+respawnFrame.BorderSizePixel = 0
+respawnFrame.Visible = false
+respawnFrame.Parent = gui
+Instance.new("UICorner", respawnFrame).CornerRadius = UDim.new(0, 10)
+Instance.new("UIDragDetector", respawnFrame)
+
+element("TextLabel", {
+    Size = UDim2.new(1, -40, 0, 24), Position = UDim2.new(0, 12, 0, 5),
+    BackgroundTransparency = 1, TextSize = 14, TextXAlignment = Enum.TextXAlignment.Left,
+    Text = "RESPAWN", Parent = respawnFrame,
+})
+local respawnClose = element("TextButton", {
+    Size = UDim2.new(0, 20, 0, 20), Position = UDim2.new(1, -26, 0, 7),
+    BackgroundColor3 = Color3.fromRGB(90, 90, 90), Text = "-", Parent = respawnFrame,
+})
+local getPosButton = element("TextButton", {
+    Size = UDim2.new(0, 130, 0, 28), Position = UDim2.new(0, 12, 0, 34),
+    BackgroundColor3 = Color3.fromRGB(40, 90, 150), Text = "GET POSISI", Parent = respawnFrame,
+})
+local tpPosButton = element("TextButton", {
+    Size = UDim2.new(1, -160, 0, 28), Position = UDim2.new(0, 148, 0, 34),
+    BackgroundColor3 = Color3.fromRGB(20, 120, 60), Text = "TP", Parent = respawnFrame,
+})
+local posLabel = element("TextLabel", {
+    Size = UDim2.new(1, -24, 0, 20), Position = UDim2.new(0, 12, 0, 66),
+    BackgroundTransparency = 1, Font = Enum.Font.SourceSans, TextSize = 12,
+    TextColor3 = Color3.fromRGB(190, 190, 190), TextXAlignment = Enum.TextXAlignment.Left,
+    Parent = respawnFrame,
+})
+local respawnButton = element("TextButton", {
+    Size = UDim2.new(1, -24, 0, 30), Position = UDim2.new(0, 12, 0, 90),
+    BackgroundColor3 = Color3.fromRGB(150, 50, 50), Text = "RESPAWN", Parent = respawnFrame,
+})
+local respawnStatus = element("TextLabel", {
+    Size = UDim2.new(1, -24, 0, 36), Position = UDim2.new(0, 12, 0, 124),
+    BackgroundTransparency = 1, Font = Enum.Font.SourceSans, TextSize = 12, TextWrapped = true,
+    TextColor3 = Color3.fromRGB(190, 190, 190), TextXAlignment = Enum.TextXAlignment.Left,
+    TextYAlignment = Enum.TextYAlignment.Top, Text = "", Parent = respawnFrame,
+})
+
+local function refreshRespawnWindow()
+    if savedCFrame then
+        local p = savedCFrame.Position
+        posLabel.Text = string.format("Tersimpan: (%.0f, %.0f, %.0f)", p.X, p.Y, p.Z)
+    else
+        posLabel.Text = "Belum ada posisi tersimpan"
+    end
+end
+refreshRespawnWindow()
+
+local function teleportToSaved()
+    local character = player.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if not savedCFrame then
+        respawnStatus.Text = "Belum ada posisi, tekan GET POSISI dulu"
+        return false
+    end
+    if not character or not root then
+        return false
+    end
+    character:PivotTo(savedCFrame)
+    root.AssemblyLinearVelocity = Vector3.zero
+    respawnStatus.Text = "Kembali ke posisi tersimpan"
+    return true
+end
+
+table.insert(connections, getPosButton.Activated:Connect(function()
+    local root = getRoot()
+    if not root then
+        respawnStatus.Text = "Karakter belum ada"
+        return
+    end
+    savedCFrame = root.CFrame
+    pcall(function()
+        if writefile then
+            writefile(POSITION_FILE, HttpService:JSONEncode({ savedCFrame:GetComponents() }))
+        end
+    end)
+    refreshRespawnWindow()
+    respawnStatus.Text = "Posisi sekarang disimpan"
+end))
+table.insert(connections, tpPosButton.Activated:Connect(teleportToSaved))
+
+-- RESPAWN: matikan karakter supaya game memunculkan karakter baru
+table.insert(connections, respawnButton.Activated:Connect(function()
+    local character = player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if not humanoid then
+        respawnStatus.Text = "Karakter belum ada"
+        return
+    end
+    respawnStatus.Text = "Respawn..."
+    humanoid.Health = 0
+end))
+
+-- ==========================================================
+-- MENU: buka / tutup window TREE & DROP
+-- ==========================================================
+local function refreshMenu()
+    respawnMenuButton.BackgroundColor3 = respawnFrame.Visible and Color3.fromRGB(90, 90, 90) or Color3.fromRGB(55, 55, 55)
+    treeMenuButton.BackgroundColor3 = frame.Visible and Color3.fromRGB(90, 90, 90) or Color3.fromRGB(55, 55, 55)
+    dropMenuButton.BackgroundColor3 = dropFrame.Visible and Color3.fromRGB(90, 90, 90) or Color3.fromRGB(55, 55, 55)
+end
+local function toggleTreeWindow()
+    frame.Visible = not frame.Visible
+    refreshMenu()
+end
+local function toggleDropWindow()
+    dropFrame.Visible = not dropFrame.Visible
+    refreshMenu()
+end
+table.insert(connections, treeMenuButton.Activated:Connect(toggleTreeWindow))
+table.insert(connections, treeClose.Activated:Connect(toggleTreeWindow))
+table.insert(connections, dropMenuButton.Activated:Connect(toggleDropWindow))
+table.insert(connections, dropClose.Activated:Connect(toggleDropWindow))
+local function toggleRespawnWindow()
+    respawnFrame.Visible = not respawnFrame.Visible
+    refreshMenu()
+end
+table.insert(connections, respawnMenuButton.Activated:Connect(toggleRespawnWindow))
+table.insert(connections, respawnClose.Activated:Connect(toggleRespawnWindow))
+
+-- ==========================================================
+-- TOMBOL & TUTUP
+-- ==========================================================
+local function toggleAutoF()
+    autoF = not autoF
+    refreshAutoFButton()
+end
+
+local function stopScript()
+    isAlive = false
+    autoF = false
+    dropActive = false
+    if lockRotation then
+        setLockRotation(false)
+    end
+    for _, connection in ipairs(rowConnections) do
+        connection:Disconnect()
+    end
+    for _, connection in ipairs(connections) do
+        connection:Disconnect()
+    end
+    gui:Destroy()
+    _G.StopEnchantTree = nil
+end
+_G.StopEnchantTree = stopScript
+
+table.insert(connections, scanButton.Activated:Connect(function()
+    scanTrees()
+    refreshTable()
+end))
+table.insert(connections, autoFButton.Activated:Connect(toggleAutoF))
+table.insert(connections, lockButton.Activated:Connect(function()
+    setLockRotation(not lockRotation)
+end))
+table.insert(connections, exitButton.Activated:Connect(stopScript))
+table.insert(connections, UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed or UserInputService:GetFocusedTextBox() then
+        return
+    end
+    if input.KeyCode == Enum.KeyCode.Zero then
+        toggleAutoF()
+    elseif input.KeyCode == Enum.KeyCode.End then
+        stopScript()
+    end
+end))
+
+-- Status KOSONG / TERISI diperbarui otomatis (tanpa scan ulang pohon)
+task.spawn(function()
+    while isAlive do
+        task.wait(AUTO_REFRESH)
+        if isAlive and #trees > 0 then
+            pcall(refreshTable)
+        end
+    end
+end)-- ==========================================================
+-- ENCHANT TREE (versi simpel) + AUTO DROP
+-- ==========================================================
+-- Menu utama: tombol "TREE" dan "DROP" untuk buka / tutup window masing-masing.
+-- TP hanya SEKALI saat tombol TP ditekan (tidak pindah-pindah sendiri), cocok untuk
+-- menaruh beberapa akun di pohon yang berbeda.
+--
+-- WINDOW TREE:
+--   1. SCAN TREE : cari semua Enchanted Tree (yang punya ProximityPrompt) di
+--                  workspace.Maps.Vegetation.Trees, lalu cek ada pemain lain di sekitarnya.
+--   2. TABEL     : Enchant Tree 1 | KOSONG / TERISI (nama + jarak pemain) | jarak | [TP]
+--   3. TP        : teleport ke pohon itu (cek ulang dulu: hanya kalau masih KOSONG)
+--   4. AUTO F    : tekan F otomatis tiap "Jeda F" detik (START/STOP)
+--   5. LOCK ROTASI: badan karakter tidak berputar (arah hadap dikunci)
+-- WINDOW DROP: drop item (Mat_ColorfulLog) dari slot inventory 1 - 25 tiap 1 detik
+--   lewat Remotes.Inventory.RequestDropItem { inventorySlot, quantity, itemId, category }
+-- WINDOW RESPAWN:
+--   GET POSISI = simpan posisi (CFrame) sekarang (disimpan ke file per akun)
+--   TP         = kembali ke posisi tersimpan (tanpa scan tree lagi)
+--   RESPAWN    = respawn karakter (saja)
+-- Tombol: 0 = start/stop auto F | End atau X (menu) = tutup script
+-- ==========================================================
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local UserInputService = game:GetService("UserInputService")
+local CoreGui = game:GetService("CoreGui")
+
+local player = Players.LocalPlayer
+
+-- ==========================================================
+-- PENGATURAN
+-- ==========================================================
+local TREE_FOLDER_PATH = { "Maps", "Vegetation", "Trees" }
+local TREE_PREFIX = "EnchantedTree"
+local DEFAULT_PLAYER_RADIUS = 10  -- ada pemain lain sedekat ini dari pohon = TERISI
+local DEFAULT_F_DELAY = 1         -- jeda auto F (detik)
+local DEFAULT_OFFSET_Y = 0        -- offset tinggi saat teleport ke pohon
+local AUTO_REFRESH = 3            -- tabel diperbarui otomatis tiap sekian detik (saat terbuka)
+
+if _G.StopEnchantTree then
+    _G.StopEnchantTree()
+end
+
+local isAlive = true
+local autoF = false
+local lockRotation = false
+local connections = {}
+local trees = {} -- hasil scan: { model, position, name }
+
+-- ==========================================================
+-- UI
+-- ==========================================================
+local gui = Instance.new("ScreenGui")
+gui.Name = "EnchantTreeUI"
+gui.ResetOnSpawn = false
+gui.Parent = CoreGui
+
+-- Menu utama (TREE / DROP)
+local menu = Instance.new("Frame")
+menu.Size = UDim2.new(0, 160, 0, 144)
+menu.Position = UDim2.new(0, 30, 0, 120)
+menu.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
+menu.BorderSizePixel = 0
+menu.Parent = gui
+Instance.new("UICorner", menu).CornerRadius = UDim.new(0, 10)
+Instance.new("UIDragDetector", menu)
+
+-- Window TREE
+local frame = Instance.new("Frame")
+frame.Size = UDim2.new(0, 340, 0, 420)
+frame.Position = UDim2.new(0, 200, 0, 120)
+frame.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
+frame.BorderSizePixel = 0
+frame.Visible = false
+frame.Parent = gui
+Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 10)
+Instance.new("UIDragDetector", frame)
+
+local function element(className, props)
+    local object = Instance.new(className)
+    object.BorderSizePixel = 0
+    object.Font = Enum.Font.SourceSansBold
+    object.TextSize = 13
+    object.TextColor3 = Color3.fromRGB(255, 255, 255)
+    for key, value in pairs(props) do
+        object[key] = value
+    end
+    object.Parent = props.Parent or frame
+    if className ~= "TextLabel" then
+        Instance.new("UICorner", object).CornerRadius = UDim.new(0, 5)
+    end
+    return object
+end
+
+local function label(x, y, width, text)
+    return element("TextLabel", {
+        Size = UDim2.new(0, width, 0, 26), Position = UDim2.new(0, x, 0, y),
+        BackgroundTransparency = 1, Font = Enum.Font.SourceSans,
+        TextColor3 = Color3.fromRGB(190, 190, 190), TextXAlignment = Enum.TextXAlignment.Left,
+        Text = text,
+    })
+end
+
+local function box(x, y, width, text)
+    return element("TextBox", {
+        Size = UDim2.new(0, width, 0, 26), Position = UDim2.new(0, x, 0, y),
+        BackgroundColor3 = Color3.fromRGB(50, 50, 50), Font = Enum.Font.SourceSans,
+        Text = tostring(text), ClearTextOnFocus = false,
+    })
+end
+
+-- Isi menu utama
+element("TextLabel", {
+    Size = UDim2.new(1, -40, 0, 24), Position = UDim2.new(0, 12, 0, 5),
+    BackgroundTransparency = 1, TextSize = 14, TextXAlignment = Enum.TextXAlignment.Left,
+    Text = "ENCHANT", Parent = menu,
+})
+local exitButton = element("TextButton", {
+    Size = UDim2.new(0, 20, 0, 20), Position = UDim2.new(1, -26, 0, 7),
+    BackgroundColor3 = Color3.fromRGB(150, 40, 40), Text = "X", Parent = menu,
+})
+local treeMenuButton = element("TextButton", {
+    Size = UDim2.new(1, -24, 0, 30), Position = UDim2.new(0, 12, 0, 34),
+    BackgroundColor3 = Color3.fromRGB(55, 55, 55), TextSize = 14, Text = "TREE", Parent = menu,
+})
+local dropMenuButton = element("TextButton", {
+    Size = UDim2.new(1, -24, 0, 30), Position = UDim2.new(0, 12, 0, 70),
+    BackgroundColor3 = Color3.fromRGB(55, 55, 55), TextSize = 14, Text = "DROP", Parent = menu,
+})
+local respawnMenuButton = element("TextButton", {
+    Size = UDim2.new(1, -24, 0, 30), Position = UDim2.new(0, 12, 0, 106),
+    BackgroundColor3 = Color3.fromRGB(55, 55, 55), TextSize = 14, Text = "RESPAWN", Parent = menu,
+})
+
+-- Judul window TREE + tombol tutup
+element("TextLabel", {
+    Size = UDim2.new(1, -40, 0, 24), Position = UDim2.new(0, 12, 0, 5),
+    BackgroundTransparency = 1, TextSize = 14, TextXAlignment = Enum.TextXAlignment.Left,
+    Text = "TREE",
+})
+local treeClose = element("TextButton", {
+    Size = UDim2.new(0, 20, 0, 20), Position = UDim2.new(1, -26, 0, 7),
+    BackgroundColor3 = Color3.fromRGB(90, 90, 90), Text = "-",
+})
+
+-- Baris pengaturan
+label(12, 34, 110, "Radius pemain")
+local radiusBox = box(110, 34, 50, DEFAULT_PLAYER_RADIUS)
+label(176, 34, 80, "Jeda F (dtk)")
+local fDelayBox = box(256, 34, 50, DEFAULT_F_DELAY)
+label(12, 64, 110, "Offset Y TP")
+local offsetBox = box(110, 64, 50, DEFAULT_OFFSET_Y)
+
+-- Tombol
+local scanButton = element("TextButton", {
+    Size = UDim2.new(0, 100, 0, 28), Position = UDim2.new(0, 12, 0, 96),
+    BackgroundColor3 = Color3.fromRGB(40, 90, 150), Text = "SCAN TREE",
+})
+local autoFButton = element("TextButton", {
+    Size = UDim2.new(0, 100, 0, 28), Position = UDim2.new(0, 120, 0, 96),
+    BackgroundColor3 = Color3.fromRGB(20, 120, 60), Text = "AUTO F: OFF",
+})
+local lockButton = element("TextButton", {
+    Size = UDim2.new(0, 100, 0, 28), Position = UDim2.new(0, 228, 0, 96),
+    BackgroundColor3 = Color3.fromRGB(70, 70, 70), Text = "LOCK ROTASI: OFF",
+    TextSize = 11,
+})
+
+local statusLabel = element("TextLabel", {
+    Size = UDim2.new(1, -24, 0, 20), Position = UDim2.new(0, 12, 0, 128),
+    BackgroundTransparency = 1, Font = Enum.Font.SourceSans, TextSize = 12,
+    TextColor3 = Color3.fromRGB(190, 190, 190), TextXAlignment = Enum.TextXAlignment.Left,
+    Text = "Tekan SCAN TREE | 0 = auto F",
+})
+local function setStatus(text)
+    statusLabel.Text = text
+end
+
+local scroll = Instance.new("ScrollingFrame")
+scroll.Size = UDim2.new(1, -16, 1, -160)
+scroll.Position = UDim2.new(0, 8, 0, 152)
+scroll.BackgroundTransparency = 1
+scroll.BorderSizePixel = 0
+scroll.ScrollBarThickness = 4
+scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+scroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+scroll.Parent = frame
+local layout = Instance.new("UIListLayout")
+layout.Padding = UDim.new(0, 3)
+layout.SortOrder = Enum.SortOrder.LayoutOrder
+layout.Parent = scroll
+
+-- ==========================================================
+-- SCAN POHON (yang punya ProximityPrompt)
+-- ==========================================================
+local function getRoot()
+    local character = player.Character
+    return character and character:FindFirstChild("HumanoidRootPart")
+end
+
+local function getTreeFolder()
+    local current = workspace
+    for _, name in ipairs(TREE_FOLDER_PATH) do
+        current = current and current:FindFirstChild(name)
+    end
+    return current
+end
+
+-- Posisi pohon = part tempat ProximityPrompt menempel (titik interaksi tebang)
+local function getPromptPosition(model)
+    local prompt = model:FindFirstChildWhichIsA("ProximityPrompt", true)
+    if not prompt then
+        return nil
+    end
+    local parent = prompt.Parent
+    if parent:IsA("Attachment") then
+        return parent.WorldPosition
+    elseif parent:IsA("BasePart") then
+        return parent.Position
+    elseif parent:IsA("Model") then
+        return parent:GetPivot().Position
+    end
+    return nil
+end
+
+local function scanTrees()
+    trees = {}
+    local folder = getTreeFolder()
+    if not folder then
+        setStatus("Folder Maps > Vegetation > Trees tidak ditemukan")
+        return
+    end
+    for _, model in ipairs(folder:GetChildren()) do
+        if model.Name:sub(1, #TREE_PREFIX) == TREE_PREFIX then
+            local position = getPromptPosition(model)
+            if position then
+                table.insert(trees, { model = model, position = position })
+            end
+        end
+    end
+    -- Urut dari yang terdekat dengan karakter
+    local root = getRoot()
+    if root then
+        table.sort(trees, function(a, b)
+            return (a.position - root.Position).Magnitude < (b.position - root.Position).Magnitude
+        end)
+    end
+    for index, tree in ipairs(trees) do
+        tree.name = "Enchant Tree " .. index
+    end
+end
+
+-- Pemain lain terdekat dari pohon dalam radius (atau nil)
+local function playerNearTree(position)
+    local radius = tonumber(radiusBox.Text) or DEFAULT_PLAYER_RADIUS
+    local best, bestDistance = nil, radius
+    for _, other in ipairs(Players:GetPlayers()) do
+        local character = other ~= player and other.Character
+        local otherRoot = character and character:FindFirstChild("HumanoidRootPart")
+        if otherRoot then
+            local distance = (otherRoot.Position - position).Magnitude
+            if distance <= bestDistance then
+                best, bestDistance = other, distance
+            end
+        end
+    end
+    return best, best and bestDistance
+end
+
+-- ==========================================================
+-- TELEPORT
+-- ==========================================================
+local function teleportToTree(tree)
+    if not tree.model.Parent then
+        setStatus(tree.name .. " sudah hilang, SCAN lagi")
+        return
+    end
+    local other, distance = playerNearTree(tree.position)
+    if other then
+        setStatus(string.format("%s TERISI (%s, %.0f stud), batal TP", tree.name, other.DisplayName, distance))
+        return
+    end
+    local character = player.Character
+    local root = getRoot()
+    if not character or not root then
+        return
+    end
+    local standAt = tree.position + Vector3.new(0, tonumber(offsetBox.Text) or DEFAULT_OFFSET_Y, 0)
+    local look = root.CFrame.LookVector * Vector3.new(1, 0, 1)
+    look = look.Magnitude > 0.01 and look.Unit or Vector3.new(0, 0, -1)
+    character:PivotTo(CFrame.lookAt(standAt, standAt + look))
+    root.AssemblyLinearVelocity = Vector3.zero
+    setStatus("Teleport ke " .. tree.name)
+end
+
+-- ==========================================================
+-- TABEL
+-- ==========================================================
+local rowConnections = {}
+
+local function refreshTable()
+    for _, connection in ipairs(rowConnections) do
+        connection:Disconnect()
+    end
+    rowConnections = {}
+    for _, child in ipairs(scroll:GetChildren()) do
+        if child:IsA("Frame") then
+            child:Destroy()
+        end
+    end
+
+    local root = getRoot()
+    local empty = 0
+    for index, tree in ipairs(trees) do
+        local other, distance = playerNearTree(tree.position)
+        local isEmpty = other == nil and tree.model.Parent ~= nil
+        if isEmpty then
+            empty += 1
+        end
+
+        local row = Instance.new("Frame")
+        row.Size = UDim2.new(1, -6, 0, 28)
+        row.BackgroundColor3 = Color3.fromRGB(48, 48, 48)
+        row.BorderSizePixel = 0
+        row.LayoutOrder = index
+        row.Parent = scroll
+        Instance.new("UICorner", row).CornerRadius = UDim.new(0, 5)
+
+        local myDistance = root and (tree.position - root.Position).Magnitude
+        element("TextLabel", {
+            Size = UDim2.new(0, 95, 1, 0), Position = UDim2.new(0, 6, 0, 0),
+            BackgroundTransparency = 1, Font = Enum.Font.SourceSans, TextSize = 12,
+            TextXAlignment = Enum.TextXAlignment.Left,
+            Text = string.format("%s%s", tree.name, myDistance and string.format(" (%.0f)", myDistance) or ""),
+            Parent = row,
+        })
+        element("TextLabel", {
+            Size = UDim2.new(1, -160, 1, 0), Position = UDim2.new(0, 104, 0, 0),
+            BackgroundTransparency = 1, Font = Enum.Font.SourceSansBold, TextSize = 12,
+            TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+            TextColor3 = isEmpty and Color3.fromRGB(120, 255, 120) or Color3.fromRGB(255, 110, 110),
+            Text = isEmpty and "KOSONG"
+                or (other and string.format("TERISI: %s (%.0f)", other.DisplayName, distance) or "HILANG"),
+            Parent = row,
+        })
+        local tpButton = element("TextButton", {
+            Size = UDim2.new(0, 44, 0, 22), Position = UDim2.new(1, -50, 0, 3),
+            BackgroundColor3 = isEmpty and Color3.fromRGB(40, 90, 150) or Color3.fromRGB(70, 70, 70),
+            TextSize = 12, Text = "TP", Parent = row,
+        })
+        table.insert(rowConnections, tpButton.Activated:Connect(function()
+            teleportToTree(tree)
+            refreshTable()
+        end))
+    end
+    setStatus(string.format("%d pohon | %d kosong | %d terisi", #trees, empty, #trees - empty))
+end
+
+-- ==========================================================
+-- AUTO F
+-- ==========================================================
+local function refreshAutoFButton()
+    autoFButton.Text = autoF and "AUTO F: ON" or "AUTO F: OFF"
+    autoFButton.BackgroundColor3 = autoF and Color3.fromRGB(120, 30, 30) or Color3.fromRGB(20, 120, 60)
+end
+
+local function pressF()
+    VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.F, false, game)
+    task.wait(0.05)
+    VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.F, false, game)
+end
+
+task.spawn(function()
+    while isAlive do
+        if autoF then
+            pressF()
+            local delay = math.max(tonumber(fDelayBox.Text) or DEFAULT_F_DELAY, 0.2)
+            local waited = 0
+            while waited < delay and autoF and isAlive do
+                waited += task.wait()
+            end
+        else
+            task.wait(0.2)
+        end
+    end
+end)
+
+-- ==========================================================
+-- LOCK ROTASI: arah hadap badan dikunci (posisi tetap bebas)
+-- ==========================================================
+local lockedLook = nil
+local function setLockRotation(enabled)
+    lockRotation = enabled
+    local character = player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    local root = getRoot()
+    if humanoid then
+        humanoid.AutoRotate = not enabled -- badan tidak ikut berputar ke arah jalan / kamera
+    end
+    lockedLook = nil
+    if enabled and root then
+        local look = root.CFrame.LookVector * Vector3.new(1, 0, 1)
+        lockedLook = look.Magnitude > 0.01 and look.Unit or Vector3.new(0, 0, -1)
+    end
+    lockButton.Text = enabled and "LOCK ROTASI: ON" or "LOCK ROTASI: OFF"
+    lockButton.BackgroundColor3 = enabled and Color3.fromRGB(150, 90, 30) or Color3.fromRGB(70, 70, 70)
+end
+
+table.insert(connections, RunService.Heartbeat:Connect(function()
+    if not lockRotation or not lockedLook then
+        return
+    end
+    local root = getRoot()
+    if root then
+        local look = root.CFrame.LookVector * Vector3.new(1, 0, 1)
+        -- Koreksi hanya kalau arah bergeser (supaya tidak bergetar)
+        if look.Magnitude > 0.01 and look.Unit:Dot(lockedLook) < 0.999 then
+            root.CFrame = CFrame.lookAt(root.Position, root.Position + lockedLook)
+            root.AssemblyAngularVelocity = Vector3.zero
+        end
+    end
+end))
+
+-- ==========================================================
+-- WINDOW DROP (auto drop Colorful Log dari inventory)
+-- ==========================================================
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local dropActive = false
+local dropRepeat = false
+local dropSent = 0
+
+local dropFrame = Instance.new("Frame")
+dropFrame.Size = UDim2.new(0, 230, 0, 330)
+dropFrame.Position = UDim2.new(0, 550, 0, 120)
+dropFrame.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
+dropFrame.BorderSizePixel = 0
+dropFrame.Visible = false
+dropFrame.Parent = gui
+Instance.new("UICorner", dropFrame).CornerRadius = UDim.new(0, 10)
+Instance.new("UIDragDetector", dropFrame)
+
+element("TextLabel", {
+    Size = UDim2.new(1, -40, 0, 24), Position = UDim2.new(0, 12, 0, 5),
+    BackgroundTransparency = 1, TextSize = 14, TextXAlignment = Enum.TextXAlignment.Left,
+    Text = "DROP", Parent = dropFrame,
+})
+local dropClose = element("TextButton", {
+    Size = UDim2.new(0, 20, 0, 20), Position = UDim2.new(1, -26, 0, 7),
+    BackgroundColor3 = Color3.fromRGB(90, 90, 90), Text = "-", Parent = dropFrame,
+})
+
+local function dropField(y, text, default, width)
+    width = width or 60
+    element("TextLabel", {
+        Size = UDim2.new(0, 200 - width, 0, 26), Position = UDim2.new(0, 12, 0, y),
+        BackgroundTransparency = 1, Font = Enum.Font.SourceSans,
+        TextColor3 = Color3.fromRGB(190, 190, 190), TextXAlignment = Enum.TextXAlignment.Left,
+        Text = text, Parent = dropFrame,
+    })
+    return element("TextBox", {
+        Size = UDim2.new(0, width, 0, 26), Position = UDim2.new(1, -12 - width, 0, y),
+        BackgroundColor3 = Color3.fromRGB(50, 50, 50), Font = Enum.Font.SourceSans,
+        Text = tostring(default), ClearTextOnFocus = false, Parent = dropFrame,
+    })
+end
+
+local dropItemBox = dropField(34, "Item", "Mat_ColorfulLog", 120)
+local dropCategoryBox = dropField(64, "Kategori", "Material", 120)
+local dropQuantityBox = dropField(94, "Jumlah per slot", 99)
+local dropFromBox = dropField(124, "Dari slot", 1)
+local dropToBox = dropField(154, "Sampai slot", 25)
+local dropDelayBox = dropField(184, "Jeda per slot (dtk)", 1)
+
+local dropRepeatButton = element("TextButton", {
+    Size = UDim2.new(1, -24, 0, 24), Position = UDim2.new(0, 12, 0, 216),
+    BackgroundColor3 = Color3.fromRGB(70, 70, 70), TextSize = 12, Parent = dropFrame,
+})
+local dropStartButton = element("TextButton", {
+    Size = UDim2.new(1, -24, 0, 28), Position = UDim2.new(0, 12, 0, 246),
+    BackgroundColor3 = Color3.fromRGB(20, 120, 60), Text = "START DROP", Parent = dropFrame,
+})
+local dropStatus = element("TextLabel", {
+    Size = UDim2.new(1, -24, 0, 44), Position = UDim2.new(0, 12, 0, 280),
+    BackgroundTransparency = 1, Font = Enum.Font.SourceSans, TextSize = 12, TextWrapped = true,
+    TextColor3 = Color3.fromRGB(190, 190, 190), TextXAlignment = Enum.TextXAlignment.Left,
+    TextYAlignment = Enum.TextYAlignment.Top, Text = "Siap", Parent = dropFrame,
+})
+
+local function refreshDropButtons()
+    dropRepeatButton.Text = dropRepeat and "ULANG dari awal: ON" or "ULANG dari awal: OFF (sekali jalan)"
+    dropRepeatButton.BackgroundColor3 = dropRepeat and Color3.fromRGB(30, 100, 50) or Color3.fromRGB(70, 70, 70)
+    dropStartButton.Text = dropActive and "STOP DROP" or "START DROP"
+    dropStartButton.BackgroundColor3 = dropActive and Color3.fromRGB(120, 30, 30) or Color3.fromRGB(20, 120, 60)
+end
+refreshDropButtons()
+
+local function getDropRemote()
+    local remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    local inventory = remotes and remotes:FindFirstChild("Inventory")
+    return inventory and inventory:FindFirstChild("RequestDropItem")
+end
+
+local function runDrop()
+    local item = dropItemBox.Text:match("^%s*(.-)%s*$")
+    local category = dropCategoryBox.Text:match("^%s*(.-)%s*$")
+    local quantity = tonumber(dropQuantityBox.Text)
+    local from, to = tonumber(dropFromBox.Text), tonumber(dropToBox.Text)
+    local delay = math.max(tonumber(dropDelayBox.Text) or 1, 0.3)
+    if item == "" or category == "" or not quantity or not from or not to or from > to then
+        dropStatus.Text = "Input tidak valid"
+        dropActive = false
+        refreshDropButtons()
+        return
+    end
+    repeat
+        for slot = math.floor(from), math.floor(to) do
+            if not dropActive or not isAlive then
+                return
+            end
+            local remote = getDropRemote()
+            if not remote then
+                dropStatus.Text = "Remote Inventory.RequestDropItem tidak ditemukan"
+                dropActive = false
+                refreshDropButtons()
+                return
+            end
+            pcall(function()
+                remote:FireServer({
+                    inventorySlot = slot,
+                    quantity = math.floor(quantity),
+                    itemId = item,
+                    category = category,
+                })
+            end)
+            dropSent += 1
+            dropStatus.Text = string.format("Drop %s x%d | slot %d/%d | terkirim %d",
+                item, quantity, slot, to, dropSent)
+            local waited = 0
+            while waited < delay and dropActive and isAlive do
+                waited += task.wait()
+            end
+        end
+    until not dropRepeat or not dropActive or not isAlive
+    if dropActive then
+        dropActive = false
+        refreshDropButtons()
+        dropStatus.Text = string.format("Selesai: slot %d-%d | terkirim %d", from, to, dropSent)
+    end
+end
+
+table.insert(connections, dropStartButton.Activated:Connect(function()
+    dropActive = not dropActive
+    refreshDropButtons()
+    if dropActive then
+        task.spawn(runDrop)
+    else
+        dropStatus.Text = string.format("Berhenti | terkirim %d", dropSent)
+    end
+end))
+table.insert(connections, dropRepeatButton.Activated:Connect(function()
+    dropRepeat = not dropRepeat
+    refreshDropButtons()
+end))
+
+-- ==========================================================
+-- WINDOW RESPAWN: simpan posisi, TP balik, respawn
+-- ==========================================================
+local HttpService = game:GetService("HttpService")
+local POSITION_FILE = "enchant_position_" .. player.UserId .. ".json" -- per akun
+local savedCFrame = nil
+
+pcall(function()
+    if isfile and readfile and isfile(POSITION_FILE) then
+        local data = HttpService:JSONDecode(readfile(POSITION_FILE))
+        if type(data) == "table" and #data == 12 then
+            savedCFrame = CFrame.new(table.unpack(data))
+        end
+    end
+end)
+
+local respawnFrame = Instance.new("Frame")
+respawnFrame.Size = UDim2.new(0, 230, 0, 166)
+respawnFrame.Position = UDim2.new(0, 200, 0, 550)
+respawnFrame.BackgroundColor3 = Color3.fromRGB(35, 35, 35)
+respawnFrame.BorderSizePixel = 0
+respawnFrame.Visible = false
+respawnFrame.Parent = gui
+Instance.new("UICorner", respawnFrame).CornerRadius = UDim.new(0, 10)
+Instance.new("UIDragDetector", respawnFrame)
+
+element("TextLabel", {
+    Size = UDim2.new(1, -40, 0, 24), Position = UDim2.new(0, 12, 0, 5),
+    BackgroundTransparency = 1, TextSize = 14, TextXAlignment = Enum.TextXAlignment.Left,
+    Text = "RESPAWN", Parent = respawnFrame,
+})
+local respawnClose = element("TextButton", {
+    Size = UDim2.new(0, 20, 0, 20), Position = UDim2.new(1, -26, 0, 7),
+    BackgroundColor3 = Color3.fromRGB(90, 90, 90), Text = "-", Parent = respawnFrame,
+})
+local getPosButton = element("TextButton", {
+    Size = UDim2.new(0, 130, 0, 28), Position = UDim2.new(0, 12, 0, 34),
+    BackgroundColor3 = Color3.fromRGB(40, 90, 150), Text = "GET POSISI", Parent = respawnFrame,
+})
+local tpPosButton = element("TextButton", {
+    Size = UDim2.new(1, -160, 0, 28), Position = UDim2.new(0, 148, 0, 34),
+    BackgroundColor3 = Color3.fromRGB(20, 120, 60), Text = "TP", Parent = respawnFrame,
+})
+local posLabel = element("TextLabel", {
+    Size = UDim2.new(1, -24, 0, 20), Position = UDim2.new(0, 12, 0, 66),
+    BackgroundTransparency = 1, Font = Enum.Font.SourceSans, TextSize = 12,
+    TextColor3 = Color3.fromRGB(190, 190, 190), TextXAlignment = Enum.TextXAlignment.Left,
+    Parent = respawnFrame,
+})
+local respawnButton = element("TextButton", {
+    Size = UDim2.new(1, -24, 0, 30), Position = UDim2.new(0, 12, 0, 90),
+    BackgroundColor3 = Color3.fromRGB(150, 50, 50), Text = "RESPAWN", Parent = respawnFrame,
+})
+local respawnStatus = element("TextLabel", {
+    Size = UDim2.new(1, -24, 0, 36), Position = UDim2.new(0, 12, 0, 124),
+    BackgroundTransparency = 1, Font = Enum.Font.SourceSans, TextSize = 12, TextWrapped = true,
+    TextColor3 = Color3.fromRGB(190, 190, 190), TextXAlignment = Enum.TextXAlignment.Left,
+    TextYAlignment = Enum.TextYAlignment.Top, Text = "", Parent = respawnFrame,
+})
+
+local function refreshRespawnWindow()
+    if savedCFrame then
+        local p = savedCFrame.Position
+        posLabel.Text = string.format("Tersimpan: (%.0f, %.0f, %.0f)", p.X, p.Y, p.Z)
+    else
+        posLabel.Text = "Belum ada posisi tersimpan"
+    end
+end
+refreshRespawnWindow()
+
+local function teleportToSaved()
+    local character = player.Character
+    local root = character and character:FindFirstChild("HumanoidRootPart")
+    if not savedCFrame then
+        respawnStatus.Text = "Belum ada posisi, tekan GET POSISI dulu"
+        return false
+    end
+    if not character or not root then
+        return false
+    end
+    character:PivotTo(savedCFrame)
+    root.AssemblyLinearVelocity = Vector3.zero
+    respawnStatus.Text = "Kembali ke posisi tersimpan"
+    return true
+end
+
+table.insert(connections, getPosButton.Activated:Connect(function()
+    local root = getRoot()
+    if not root then
+        respawnStatus.Text = "Karakter belum ada"
+        return
+    end
+    savedCFrame = root.CFrame
+    pcall(function()
+        if writefile then
+            writefile(POSITION_FILE, HttpService:JSONEncode({ savedCFrame:GetComponents() }))
+        end
+    end)
+    refreshRespawnWindow()
+    respawnStatus.Text = "Posisi sekarang disimpan"
+end))
+table.insert(connections, tpPosButton.Activated:Connect(teleportToSaved))
+
+-- RESPAWN: matikan karakter supaya game memunculkan karakter baru
+table.insert(connections, respawnButton.Activated:Connect(function()
+    local character = player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if not humanoid then
+        respawnStatus.Text = "Karakter belum ada"
+        return
+    end
+    respawnStatus.Text = "Respawn..."
+    humanoid.Health = 0
+end))
+
+-- ==========================================================
+-- MENU: buka / tutup window TREE & DROP
+-- ==========================================================
+local function refreshMenu()
+    respawnMenuButton.BackgroundColor3 = respawnFrame.Visible and Color3.fromRGB(90, 90, 90) or Color3.fromRGB(55, 55, 55)
+    treeMenuButton.BackgroundColor3 = frame.Visible and Color3.fromRGB(90, 90, 90) or Color3.fromRGB(55, 55, 55)
+    dropMenuButton.BackgroundColor3 = dropFrame.Visible and Color3.fromRGB(90, 90, 90) or Color3.fromRGB(55, 55, 55)
+end
+local function toggleTreeWindow()
+    frame.Visible = not frame.Visible
+    refreshMenu()
+end
+local function toggleDropWindow()
+    dropFrame.Visible = not dropFrame.Visible
+    refreshMenu()
+end
+table.insert(connections, treeMenuButton.Activated:Connect(toggleTreeWindow))
+table.insert(connections, treeClose.Activated:Connect(toggleTreeWindow))
+table.insert(connections, dropMenuButton.Activated:Connect(toggleDropWindow))
+table.insert(connections, dropClose.Activated:Connect(toggleDropWindow))
+local function toggleRespawnWindow()
+    respawnFrame.Visible = not respawnFrame.Visible
+    refreshMenu()
+end
+table.insert(connections, respawnMenuButton.Activated:Connect(toggleRespawnWindow))
+table.insert(connections, respawnClose.Activated:Connect(toggleRespawnWindow))
+
+-- ==========================================================
+-- TOMBOL & TUTUP
+-- ==========================================================
+local function toggleAutoF()
+    autoF = not autoF
+    refreshAutoFButton()
+end
+
+local function stopScript()
+    isAlive = false
+    autoF = false
+    dropActive = false
+    if lockRotation then
+        setLockRotation(false)
+    end
+    for _, connection in ipairs(rowConnections) do
+        connection:Disconnect()
+    end
+    for _, connection in ipairs(connections) do
+        connection:Disconnect()
+    end
+    gui:Destroy()
+    _G.StopEnchantTree = nil
+end
+_G.StopEnchantTree = stopScript
+
+table.insert(connections, scanButton.Activated:Connect(function()
+    scanTrees()
+    refreshTable()
+end))
+table.insert(connections, autoFButton.Activated:Connect(toggleAutoF))
+table.insert(connections, lockButton.Activated:Connect(function()
+    setLockRotation(not lockRotation)
+end))
+table.insert(connections, exitButton.Activated:Connect(stopScript))
+table.insert(connections, UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed or UserInputService:GetFocusedTextBox() then
+        return
+    end
+    if input.KeyCode == Enum.KeyCode.Zero then
+        toggleAutoF()
+    elseif input.KeyCode == Enum.KeyCode.End then
+        stopScript()
+    end
+end))
+
+-- Status KOSONG / TERISI diperbarui otomatis (tanpa scan ulang pohon)
+task.spawn(function()
+    while isAlive do
+        task.wait(AUTO_REFRESH)
+        if isAlive and #trees > 0 then
+            pcall(refreshTable)
+        end
+    end
+end)
