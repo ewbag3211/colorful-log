@@ -445,18 +445,17 @@ local function pressF()
     VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.F, false, game)
 end
 
+-- Jadwal F pakai waktu tekan terakhir: F berikutnya PALING CEPAT "Jeda F" detik setelah
+-- F sebelumnya, walaupun AUTO F dimatikan lalu dinyalakan lagi di tengah jeda.
+local lastPress = -math.huge
 task.spawn(function()
     while isAlive do
-        if autoF then
+        local delay = math.max(tonumber(fDelayBox.Text) or DEFAULT_F_DELAY, 0.2)
+        if autoF and os.clock() - lastPress >= delay then
+            lastPress = os.clock()
             pressF()
-            local delay = math.max(tonumber(fDelayBox.Text) or DEFAULT_F_DELAY, 0.2)
-            local waited = 0
-            while waited < delay and autoF and isAlive do
-                waited += task.wait()
-            end
-        else
-            task.wait(0.2)
         end
+        task.wait(0.1)
     end
 end)
 
@@ -782,7 +781,12 @@ table.insert(connections, respawnClose.Activated:Connect(toggleRespawnWindow))
 -- ==========================================================
 -- TOMBOL & TUTUP
 -- ==========================================================
+local lastToggle = 0
 local function toggleAutoF()
+    if os.clock() - lastToggle < 0.5 then
+        return -- cegah dobel toggle (klik dobel / tombol 0 kepencet berulang)
+    end
+    lastToggle = os.clock()
     autoF = not autoF
     refreshAutoFButton()
 end
