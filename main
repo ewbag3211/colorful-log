@@ -229,14 +229,26 @@ local function boxTopY(cframe, size)
     return cframe.Position.Y + halfHeight
 end
 
--- Posisi pohon: pivot model pohon (tanpa ProximityPrompt / GatherProxy)
+-- Posisi pohon (pohon boleh berupa Model, Part, ATAU Folder):
+--   Model = pivot | Part = posisinya | lainnya (Folder) = batang (..._Trunk_...) atau
+--   part pertama di dalamnya
 local function getPromptPosition(model)
     if model:IsA("Model") then
         return model:GetPivot().Position
     elseif model:IsA("BasePart") then
         return model.Position
     end
-    return nil
+    for _, child in ipairs(model:GetDescendants()) do
+        if child.Name:find("Trunk", 1, true) then
+            if child:IsA("Model") then
+                return child:GetPivot().Position
+            elseif child:IsA("BasePart") then
+                return child.Position
+            end
+        end
+    end
+    local part = model:FindFirstChildWhichIsA("BasePart", true)
+    return part and part.Position or nil
 end
 
 -- Scan: cari model bernama EnchantedTree... di folder Trees. Kalau folder tidak ketemu
@@ -245,9 +257,9 @@ end
 local function scanTrees()
     trees = {}
     local function isTree(object)
+        -- Kelas apa pun (Model / Part / Folder), asal namanya EnchantedTree... dan bukan batang
         return object.Name:sub(1, #TREE_PREFIX) == TREE_PREFIX
             and not object.Name:find("_Trunk", 1, true)
-            and (object:IsA("Model") or object:IsA("BasePart"))
     end
     local function add(object)
         local position = getPromptPosition(object)
@@ -286,6 +298,13 @@ local function scanTrees()
         end
     end
     print(string.format("[Enchant Tree] scan di %s: %d pohon", where, #trees))
+    if folder then
+        local sample = folder:FindFirstChild("EnchantedTree_Type1")
+        print("[Enchant Tree] folder Trees ada, isi: " .. #folder:GetChildren()
+            .. (sample and (" | EnchantedTree_Type1 = " .. sample.ClassName) or ""))
+    else
+        print("[Enchant Tree] folder Maps.Vegetation.Trees TIDAK ditemukan")
+    end
     if #trees > 0 then
         print("[Enchant Tree] contoh: " .. trees[1].model:GetFullName())
     end
